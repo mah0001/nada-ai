@@ -21,6 +21,7 @@ from nada_ai.search.backend.opensearch.index_template import (
 )
 from nada_ai.search.backend.opensearch.mapping import EMBEDDING_FIELD, EMBEDDING_INPUT_CAP_FIELD
 from nada_ai.search.backend.opensearch.ml.setup import ensure_text_embedding_ingest_pipeline
+from nada_ai.search.backend.opensearch.search_cache import forget_semantic_results
 from nada_ai.search.backend.opensearch.studies import study_bulk_action
 from nada_ai.settings import Settings
 
@@ -297,4 +298,5 @@ class OpenSearchIngestWriter(IngestWriterPort):
                 logger.error("Bulk indexing errors: %s", err_list[:5])
             return int(success), err_list or None
         finally:
+            forget_semantic_results()  # studies were written (and stale chunks pruned)
             _close_quiet(client)

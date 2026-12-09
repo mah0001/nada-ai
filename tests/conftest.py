@@ -42,3 +42,13 @@ def _isolated_nada_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     gate.uninstall()
     yield
     gate.uninstall()
+
+
+@pytest.fixture(autouse=True)
+def _no_semantic_results_from_another_test():
+    """The semantic results cache belongs to the process: a search in one test must not answer the next."""
+    from nada_ai.search.backend.opensearch.search_cache import forget_semantic_results
+
+    forget_semantic_results()
+    yield
+    forget_semantic_results()

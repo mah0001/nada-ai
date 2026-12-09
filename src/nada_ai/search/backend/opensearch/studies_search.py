@@ -5,10 +5,11 @@ mode is advertised exactly when its executor exists.
 
 * ``browse``: no query, filters and sort only, on the study index.
 * ``lexical``: keyword search on the study index. Every matching study is returned and paged, best match first.
-* ``semantic``: vector search on the chunk index, collapsed to one hit per study, at most ``semantic_window`` studies.
-* ``hybrid``: the semantic studies (at most ``semantic_window``) fused, by rank, with the best ``fusion_window`` keyword
-  matches, followed by all the other keyword matches in score order. Any other sort orders the union of the two by
-  that sort.
+* ``semantic``: vector search on the chunk index, collapsed to one hit per study, at most ``semantic_window`` studies
+  per type.
+* ``hybrid``: the semantic studies (at most ``semantic_window`` per type) fused, by rank, with the best
+  ``fusion_window`` keyword matches, followed by all the other keyword matches in score order. Any other sort orders
+  the union of the two by that sort.
 
 The study index (one document per study) is the source of truth for what a study is: its NADA idno, its type, the
 counts. Filters are the flat ``filter_facets.<key>`` fields written at ingest on both indexes (see
@@ -21,6 +22,7 @@ see :func:`facets_body` and ``docs/studies-search-facets.md``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import re
 import unicodedata
 from collections import Counter
@@ -43,10 +45,11 @@ from nada_ai.app.studies_schemas import (
     YearRange,
 )
 from nada_ai.search.backend.opensearch.mapping import FILTER_FACETS_KEY, METADATA_OBJECT_KEY, STUDY_ALL_TEXT_FIELD
+from nada_ai.search.backend.opensearch.search_cache import LruCache
 from nada_ai.search.backend.opensearch.studies_semantic import (
     Ranked,
     StudyPolicy,
-    apply_semantic_policy,
+    apply_semantic_policy_by_type,
     knn_body,
     parse_semantic,
     rrf_fuse,
@@ -396,6 +399,8 @@ class SearchJob:
     facets: FacetRequest | None = None
     #: The most values one facet lists (setting ``studies_facet_size``).
     facet_size: int = 500
+    #: Where the semantic studies of a query are kept for a short while (see ``search_cache``); ``None``: not kept.
+    semantic_cache: LruCache | None = None
 
 
 @dataclass
@@ -858,31 +863,115 @@ async def _enrich(job: SearchJob, ranked: list[Ranked]) -> tuple[list[Ranked], f
     return kept, _took(response), [body]
 
 
-async def _semantic_block(job: SearchJob) -> tuple[list[Ranked], float, list[dict[str, Any]]]:
-    """The studies the vector search finds (at most ``semantic_window``, after the floor and the relative cutoff),
-    best first, each with NADA's idno and type. Raises ``EmbeddingUnavailable`` before any search runs."""
-    vector = await _embed(job)
-    body = knn_body(vector, filter_clauses(job.filters, CHUNK_FIELDS), job.policy)
+#: The one type indexed page by page: a study's PDF pages give it hundreds of chunks, where any other study has a few.
+PAGED_TYPE = "document"
+
+#: Studies the vector search over the other types returns, before each type keeps its ``semantic_window``: they share
+#: one search, so it brings back enough for several types to fill their window.
+OTHER_TYPES_SEARCH_FACTOR = 4
+
+
+async def _vector_search(
+    job: SearchJob, vector: list[float], clauses: list[dict[str, Any]], size: int
+) -> tuple[list[Ranked], float, list[dict[str, Any]]]:
+    """The studies (at most ``size``) one vector search finds among the chunks ``clauses`` select, best first, before
+    the floor and the cutoff."""
+    body = knn_body(vector, clauses, job.policy, size=size)
     response = await _search(job.client, job.chunk_index, body, job.timeout_seconds)
-    hits = apply_semantic_policy(parse_semantic(response, job.policy), job.policy)
-    hits, took_lookup, lookup = await _enrich(job, hits)
-    return hits, _took(response) + took_lookup, [_debug_body(body), *lookup]
+    return parse_semantic(response, job.policy), _took(response), [_debug_body(body)]
+
+
+@dataclass
+class SemanticBlocks:
+    """The semantic side of a search.
+
+    ``studies``: every semantic study, of every type, best first -- what the per-type counts, the facets and a
+    non-relevance sort count. ``tab``: those of the selected tab (``types``), best first -- what the tab ranks. Without
+    a tab the two are the same list.
+    """
+
+    tab: list[Ranked]
+    studies: list[Ranked]
+    took_ms: float
+    request_bodies: list[dict[str, Any]]
+
+
+def _in_types(ranked: Ranked, types: list[str] | None) -> bool:
+    return not types or (ranked.dataset_type or "unknown") in types
+
+
+def _semantic_cache_key(job: SearchJob) -> tuple[Any, ...]:
+    """What the semantic studies depend on: the query, the filters but the tab (``types`` only picks among them), the
+    indexes and the relevance policy."""
+    return (job.index, job.chunk_index, job.query, job.filters.model_dump_json(exclude={"types"}), job.policy)
+
+
+async def _semantic_blocks(job: SearchJob) -> SemanticBlocks:
+    """The semantic studies of the search, every type, and the tab's among them. Raises ``EmbeddingUnavailable``
+    before any search runs.
+
+    They do not depend on the tab, so they are kept for a short while (``job.semantic_cache``) and reused by a tab
+    switch, the next page or another sort. A reused result sends no request: its debug says so in place of the
+    vector searches.
+    """
+    cache, key = job.semantic_cache, _semantic_cache_key(job)
+    cached = cache.get(key) if cache is not None else None
+    if cached is not None:
+        studies, age = copy.deepcopy(cached[0]), cached[1]
+        bodies: list[dict[str, Any]] = [{"semantic_results_cache": {"hit": True, "age_seconds": round(age, 1)}}]
+        took = 0.0
+    else:
+        studies, took, bodies = await _semantic_studies(job)
+        if cache is not None:
+            cache.put(key, copy.deepcopy(studies))
+    tab = [r for r in studies if _in_types(r, job.filters.types)]
+    return SemanticBlocks(tab, studies, took, bodies)
+
+
+async def _semantic_studies(job: SearchJob) -> tuple[list[Ranked], float, list[dict[str, Any]]]:
+    """Every semantic study of the query and the filters but the tab, best first.
+
+    Two vector searches run in parallel on the one query vector: over the documents, and over every other type. Each
+    type then keeps its own ``semantic_window`` studies, cut relative to its own best score (see
+    :func:`apply_semantic_policy_by_type`). In one search over every type, the page chunks of a few dozen papers filled
+    the ``k`` candidates, and the best paper set the cutoff for every type: a query naming a region ("access to
+    electricity in Africa") lifted every Africa paper above the indicators, which then had no semantic match at all.
+    The tab only picks which of the studies it ranks, so every tab's count is exact and the same whichever tab is open.
+    """
+    vector = await _embed(job)
+    clauses = filter_clauses(job.filters, CHUNK_FIELDS)
+    type_field = f"{CHUNK_FIELDS.facets}.dataset_type"
+    window = job.policy.semantic_window
+    (documents, took_docs, bodies_docs), (others, took_others, bodies_others) = await asyncio.gather(
+        _vector_search(job, vector, [*clauses, {"term": {type_field: PAGED_TYPE}}], window),
+        _vector_search(
+            job,
+            vector,
+            [*clauses, {"bool": {"must_not": [{"term": {type_field: PAGED_TYPE}}]}}],
+            window * OTHER_TYPES_SEARCH_FACTOR,
+        ),
+    )
+    unique = {r.sid: r for r in reversed([*documents, *others])}  # a study is in one search: this is only a guard
+    hits = apply_semantic_policy_by_type(list(unique.values()), job.policy)
+    # the study index has the last word on a study's type (and drops a study the filters exclude)
+    studies, took_lookup, lookup = await _enrich(job, hits)
+    return studies, took_docs + took_others + took_lookup, [*bodies_docs, *bodies_others, *lookup]
 
 
 async def semantic(job: SearchJob) -> StudyPage:
-    """Vector search only: the semantic block, and nothing else. Any sort but relevance re-sorts the block."""
-    block, took, bodies = await _semantic_block(job)
-    if not block:
+    """Vector search only: the semantic studies, and nothing else. Any sort but relevance re-sorts them."""
+    blocks = await _semantic_blocks(job)
+    took, bodies = blocks.took_ms, blocks.request_bodies
+    if not blocks.studies:
         await _raise_if_index_empty(job)
         return (await facet_counts(job, _semantic_match([]))).into(StudyPage(0, {}, [], took, bodies))
 
     types = job.filters.types
-    counts = dict(Counter(r.dataset_type or "unknown" for r in block))
-    by_sid = {r.sid: r for r in block}
+    counts = dict(Counter(r.dataset_type or "unknown" for r in blocks.studies))
+    by_sid = {r.sid: r for r in blocks.studies}
     if job.sort_by is SortField.relevance:
         facets = await facet_counts(job, _semantic_match(list(by_sid)))
-        ordered = block if job.sort_order is SortOrder.desc else block[::-1]
-        kept = [r for r in ordered if not types or (r.dataset_type or "unknown") in types]
+        kept = blocks.tab if job.sort_order is SortOrder.desc else blocks.tab[::-1]
         page = StudyPage(len(kept), counts, [_hit(r) for r in kept[job.offset : job.offset + job.limit]], took, bodies)
         return facets.into(page)
 
@@ -953,22 +1042,29 @@ async def hybrid(job: SearchJob) -> StudyPage:
     """The semantic studies and the keyword matches, fused, then every other keyword match.
 
     With a relevance sort, the best ``fusion_window`` keyword matches and the semantic studies (at most
-    ``semantic_window``) are fused by rank: a study in both comes first, and the two lists otherwise alternate, so an
-    exact keyword match is never buried under related studies. The keyword matches beyond the window follow, best
+    ``semantic_window`` per type) are fused by rank: a study in both comes first, and the two lists otherwise
+    alternate, so an exact keyword match is never buried under related studies. The keyword matches beyond the window follow, best
     first and paged by OpenSearch. ``found`` is the fused head plus those matches, so nothing is cut, and the counts by
-    type are the keyword counts plus the head's. With any other sort the union of the semantic studies and the keyword
-    matches is ordered by that sort, so ``found`` is the same whatever the sort.
+    type are the keyword counts plus the semantic studies'. With any other sort the union of the semantic studies and
+    the keyword matches is ordered by that sort, so ``found`` is the same whatever the sort.
+
+    With a ``types`` filter (a tab) the fusion runs within the tab: the head is the tab's best keyword matches, and the
+    semantic studies are ranked among the tab's own. Fused over every type, a catalog with many documents filled the
+    keyword window with them, and an indicator that plainly matched (its title) fell behind every semantic study of the
+    tab. Each type's semantic studies are found and cut on their own (see :func:`_semantic_blocks`); the per-type counts
+    are every type's keyword matches plus its semantic studies.
     """
     assert job.query is not None
-    block, took, bodies = await _semantic_block(job)  # fail before any keyword search runs
-    if not block:
+    blocks = await _semantic_blocks(job)  # fail before any keyword search runs
+    took, bodies = blocks.took_ms, blocks.request_bodies
+    if not blocks.studies:
         page = await lexical(job)
         page.took_ms = (page.took_ms or 0.0) + took
         page.request_bodies = [*bodies, *page.request_bodies]
         return page
 
-    block_ids = [r.sid for r in block]
-    by_sid = {r.sid: r for r in block}
+    block_ids = [r.sid for r in blocks.studies]
+    by_sid = {r.sid: r for r in blocks.studies}
     types = job.filters.types
 
     facet_task = facet_counts(job, _hybrid_match(job.query, block_ids))
@@ -1002,10 +1098,11 @@ async def hybrid(job: SearchJob) -> StudyPage:
             )
         )
 
-    # the head: the best keyword matches over ALL types (the tab never changes the order), fused with the semantic studies
+    # the head: the tab's best keyword matches (the ``types`` post filter), fused with the tab's semantic studies, so
+    # that each list is ranked among the studies the tab shows
     head_body = keyword_body(
         job.query,
-        job.filters.model_copy(update={"types": None}),
+        job.filters,
         sort=relevance_sort(SortOrder.desc),
         limit=job.policy.fusion_window,
         offset=0,
@@ -1015,8 +1112,8 @@ async def hybrid(job: SearchJob) -> StudyPage:
         _search(job.client, job.index, head_body, job.timeout_seconds),
         facet_task,
     )
-    keyword_head = [_keyword_ranked(h) for h in head_response["hits"]["hits"]]
-    fused = rrf_fuse(keyword_head, block)
+    keyword_head = [r for r in (_keyword_ranked(h) for h in head_response["hits"]["hits"]) if _in_types(r, types)]
+    fused = rrf_fuse(keyword_head, blocks.tab)
 
     # A study whose title names every word of the query is put first, ahead of the fused order: rank fusion only
     # counts position, and a related study the semantic leg also found can otherwise outrank a study that plainly
@@ -1027,7 +1124,10 @@ async def hybrid(job: SearchJob) -> StudyPage:
         complete_ids = {r.sid for r in complete}
         fused = complete + [r for r in fused if r.sid not in complete_ids]
 
-    shown = [r for r in fused if not types or (r.dataset_type or "unknown") in types]
+    shown = fused  # every study of the fused head is in the tab
+    # Left out of the keyword tail and counted on their own: the fused head, and the semantic studies of the other
+    # types. Each type then counts its keyword matches plus its semantic studies, as in every tab.
+    placed = {r.sid: r.dataset_type or "unknown" for r in [*fused, *blocks.studies]}
     descending = job.sort_order is SortOrder.desc
 
     # The fused head sits at the start (best first) or the end (reversed) of the ordered result; the keyword matches
@@ -1043,7 +1143,7 @@ async def hybrid(job: SearchJob) -> StudyPage:
         sort=relevance_sort(job.sort_order),
         limit=max(1, tail_rows),  # a page inside the head still needs the total and the counts
         offset=tail_offset,
-        exclude_sids=[r.sid for r in fused],
+        exclude_sids=list(placed),
     )
     response = await _search(job.client, job.index, body, job.timeout_seconds)
     tail_found = _total(response)
@@ -1057,8 +1157,8 @@ async def hybrid(job: SearchJob) -> StudyPage:
         hits = tail_hits + [_fused_hit(r, agree) for r in shown[::-1][start : start + need]]
 
     counts = _by_type(response)
-    for r in fused:
-        counts[r.dataset_type or "unknown"] = counts.get(r.dataset_type or "unknown", 0) + 1
+    for dataset_type in placed.values():
+        counts[dataset_type] = counts.get(dataset_type, 0) + 1
     page = StudyPage(
         found=len(shown) + tail_found,
         counts_by_type=counts,

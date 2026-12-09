@@ -22,6 +22,7 @@ from nada_ai.search.backend.opensearch.index_template import (
     put_composable_index_template,
 )
 from nada_ai.search.backend.opensearch.ml.setup import ensure_text_embedding_ingest_pipeline
+from nada_ai.search.backend.opensearch.search_cache import forget_semantic_results
 from nada_ai.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -215,6 +216,7 @@ def _delete_opensearch_by_sids(settings: Settings, sids: list[int]) -> dict[str,
         studies = delete(settings.studies_index, {"terms": {"sid": sids}})
         # A deleted (or unpublished-and-removed) study's variables must not stay searchable.
         variables = delete(settings.variables_index, {"terms": {"sid": sids}})
+        forget_semantic_results()
         return {
             "backend": "opensearch",
             "index": settings.index_name,
@@ -290,6 +292,7 @@ def apply_study_options_from_extract(
             refresh=True,
             conflicts="proceed",
         )
+        forget_semantic_results()  # its options (published, filters) decide where it is found
         return {"sid": sid, "updated": True, "chunks_updated": int(chunks.get("updated") or 0)}
     finally:
         _close_quiet(client)

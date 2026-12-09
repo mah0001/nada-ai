@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from nada_ai.search.backend.opensearch.search_cache import LruCache
 from nada_ai.settings import Settings
 
 
@@ -79,6 +80,25 @@ def _cap_max_seq_length(model: Any, max_seq_length: int) -> None:
         model.max_seq_length = max_seq_length
 
 
+def plan_batches(lengths: list[int], *, max_texts: int, max_tokens: int) -> list[list[int]]:
+    """Group text indexes into encode batches, longest texts first: each batch holds at most ``max_texts`` texts and,
+    padded to its longest text, at most ``max_tokens`` tokens. A text longer than ``max_tokens`` is a batch of its own.
+    """
+    order = sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))
+    batches: list[list[int]] = []
+    batch: list[int] = []
+    for i in order:
+        # longest first: the batch's padded length is its first text's
+        longest = lengths[batch[0]] if batch else lengths[i]
+        if batch and (len(batch) >= max_texts or (len(batch) + 1) * longest > max_tokens):
+            batches.append(batch)
+            batch = []
+        batch.append(i)
+    if batch:
+        batches.append(batch)
+    return batches
+
+
 class EmbeddingService:
     """SentenceTransformer wrapper with optional asymmetric query encoding."""
 
@@ -92,6 +112,8 @@ class EmbeddingService:
             self._settings.embedding_num_threads,
             self._settings.embedding_max_seq_length,
         )
+        #: Query vectors by (prompt, prompt name, text); see ``search_cache``.
+        self._query_vectors: LruCache[np.ndarray] = LruCache(self._settings.embedding_query_cache_size)
 
     @property
     def model(self) -> Any:
@@ -112,15 +134,46 @@ class EmbeddingService:
                 pass
         return int(self._model.get_sentence_embedding_dimension())
 
+    def token_lengths(self, texts: list[str]) -> list[int]:
+        """How many tokens of each text the model reads: its length with the model's special tokens, at most the
+        input cap (the part past the cap is never read, so it takes no memory)."""
+        encoded = self._model.tokenizer(
+            texts, add_special_tokens=True, truncation=True, max_length=self.input_cap, verbose=False
+        )["input_ids"]
+        return [len(ids) for ids in encoded]
+
     def encode_corpus(self, texts: list[str], show_progress_bar: bool = False) -> np.ndarray:
+        """One normalized vector per text, in the order of ``texts``, in batches bounded by tokens.
+
+        A batch is padded to its longest text, so the memory it takes grows with *texts x longest text*, not with the
+        number of texts (on CPU, harrier-270m: about 56 KB per padded token). Texts are sorted longest first and packed
+        into batches of at most ``embedding_batch_size`` texts and at most ``embedding_max_batch_tokens`` padded
+        tokens; a text longer than that budget is embedded alone. One long text then costs its own length, never the
+        whole batch at that length, so the input cap can cover long texts. Sorting also means short texts are no
+        longer padded to a long neighbour's length.
+        """
         if not texts:
             return np.array([])
-        return self._model.encode(
-            texts,
-            batch_size=self._settings.embedding_batch_size,
-            normalize_embeddings=True,
-            show_progress_bar=show_progress_bar,
+        batches = plan_batches(
+            self.token_lengths(texts),
+            max_texts=self._settings.embedding_batch_size,
+            max_tokens=self._settings.embedding_max_batch_tokens,
         )
+        if show_progress_bar:
+            from tqdm.auto import tqdm
+
+            batches = tqdm(batches, unit="batch", desc="Embed", leave=False)
+        vectors: list[np.ndarray | None] = [None] * len(texts)
+        for batch in batches:
+            encoded = self._model.encode(
+                [texts[i] for i in batch],
+                batch_size=len(batch),
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            for i, vector in zip(batch, encoded, strict=True):
+                vectors[i] = vector
+        return np.stack(vectors)
 
     def encode_query(
         self,
@@ -130,18 +183,31 @@ class EmbeddingService:
         query_prompt: str | None = None,
         query_prompt_name: str | None = None,
     ) -> np.ndarray:
-        """Encode a search query; optional overrides apply instead of server settings when set."""
-        common = {
-            "batch_size": 1,
-            "normalize_embeddings": True,
-            "show_progress_bar": show_progress_bar,
-        }
+        """Encode a search query; optional overrides apply instead of server settings when set.
+
+        The vector is kept in memory (``embedding_query_cache_size``), so the same query on the next page or another
+        tab is not embedded again. A copy is returned: a caller may change it.
+        """
         if query_prompt is not None:
             lit, name = query_prompt, None
         elif query_prompt_name is not None:
             lit, name = None, query_prompt_name
         else:
             lit, name = self._settings.query_prompt, self._settings.query_prompt_name
+        key = (lit, name, text)
+        cached = self._query_vectors.get(key)
+        if cached is not None:
+            return cached[0].copy()
+        vector = self._encode_query(text, lit, name, show_progress_bar)
+        self._query_vectors.put(key, vector.copy())
+        return vector
+
+    def _encode_query(self, text: str, lit: str | None, name: str | None, show_progress_bar: bool) -> np.ndarray:
+        common = {
+            "batch_size": 1,
+            "normalize_embeddings": True,
+            "show_progress_bar": show_progress_bar,
+        }
         if lit:
             return self._model.encode([text], prompt=lit, **common)[0]
         if name:

@@ -42,6 +42,7 @@ from nada_ai.app.studies_schemas import (
     StudySearchResponse,
     WarningCode,
 )
+from nada_ai.search.backend.opensearch.search_cache import semantic_results_cache
 from nada_ai.search.backend.opensearch.studies_search import (
     EXECUTORS,
     EmbeddingUnavailable,
@@ -266,6 +267,7 @@ async def _execute(
         timeout_seconds=s.settings.search_timeout_seconds,
         facets=body.facets,
         facet_size=s.settings.studies_facet_size,
+        semantic_cache=semantic_results_cache(s.settings),
     )
     if mode is not EffectiveMode.browse and job.query is not None:
         exact = await exact_idno_match(job)

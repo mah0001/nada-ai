@@ -752,6 +752,8 @@ in `src/nada_ai/settings.py` unless noted.
 | `NADA_OPENSEARCH_PUT_COMPOSABLE_INDEX_TEMPLATE` | `true` | Apply knn_vector composable template pre-create/ingest |
 | `NADA_OPENSEARCH_INDEX_TEMPLATE_PRIORITY` | `500` | Template priority |
 | `NADA_OPENSEARCH_CLUSTER_AUTO_CREATE_INDEX` | unset | Cluster-level `action.auto_create_index` override |
+| `NADA_STUDIES_SEMANTIC_CACHE_SECONDS` | `60` | How long the semantic studies of a query and its filters are kept in the API process's memory. They cover every type, so a tab switch, the next page or another sort reuses them instead of embedding and searching again. Index writes made by this process empty the cache at once; a write by another process (a CLI ingest) shows once the entries expire. `0` turns it off |
+| `NADA_STUDIES_SEMANTIC_CACHE_SIZE` | `128` | How many queries' semantic studies are kept (about 10-150 KB each), least recently used dropped first. `0` turns it off |
 
 ### Qdrant
 
@@ -778,8 +780,10 @@ in `src/nada_ai/settings.py` unless noted.
 | `NADA_QUERY_PROMPT` | unset | Literal query prefix; overrides `_NAME` when set |
 | `NADA_EMBEDDING_MODEL_KWARGS_JSON` | `{"dtype": "auto"}` | Extra `SentenceTransformer(...)` kwargs (JSON) |
 | `NADA_EMBEDDING_DEVICE` | unset (auto) | Force device (`cpu`/`cuda`/`mps`) |
-| `NADA_EMBEDDING_BATCH_SIZE` | `32` | Encode batch size |
-| `NADA_EMBEDDING_MAX_SEQ_LENGTH` | `1024` | Longest input embedded, in tokens; longer texts are cut off for the vector only (stored text and keyword search keep all of it). A batch is padded to its longest text, so without a cap one very long text can run the process out of memory. Measured on CPU (harrier-270m, batch of 32 texts at the cap): +0.75 GB at 512, +1.25 GB at 1024, +2.1 GB at 2048. Each chunk stores the cap its vector was made with, and a vector is reused only at the same cap, so a change re-embeds each chunk as it is next indexed |
+| `NADA_EMBEDDING_BATCH_SIZE` | `32` | Most texts in one encode batch |
+| `NADA_EMBEDDING_MAX_BATCH_TOKENS` | `16384` | Most padded tokens in one encode batch (texts x the batch's longest text), which is what a batch's memory grows with: about 56 KB per padded token on CPU (harrier-270m, float32), so 16,384 is about 0.9 GB. Texts are sorted by length and packed under it; a text longer than the budget is embedded alone. Lower it on a small server |
+| `NADA_EMBEDDING_QUERY_CACHE_SIZE` | `1024` | Query vectors kept in the API process's memory (about 2.5 KB each), least recently used dropped first, so the same query on another page or tab is not embedded again. They never expire: a vector only changes with the model. `0` turns it off |
+| `NADA_EMBEDDING_MAX_SEQ_LENGTH` | `8192` | Longest input embedded, in tokens; longer texts are cut off for the vector only (stored text and keyword search keep all of it). Since batches are bounded by tokens (`NADA_EMBEDDING_MAX_BATCH_TOKENS`), a long text costs only its own length: one 8,192-token text took about 0.4 GB on CPU. (Before that, a batch of 32 was padded to its longest text, and the cap was 1024 to keep that from running out of memory; it cut 21% of PDF pages short.) Each chunk stores the cap its vector was made with, and a vector is reused only at the same cap, so a change re-embeds each chunk as it is next indexed |
 | `NADA_OPENSEARCH_ML_MODEL_ID` | unset (required for `opensearch_ml`) | Deployed ML Commons model id |
 | `NADA_OPENSEARCH_ML_EMBEDDING_DIMENSION` | unset (required) | Vector length — must match the knn_vector mapping |
 | `NADA_OPENSEARCH_ML_INGEST_PIPELINE_NAME` | `nada-text-embedding` | Ingest pipeline name |

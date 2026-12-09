@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from nada_ai.search.backend.opensearch.client import QUICK_REQUEST_TIMEOUT_SECONDS, build_client
+from nada_ai.search.backend.opensearch.search_cache import forget_semantic_results
 from nada_ai.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,8 @@ def index_generation(settings: Settings) -> str | None:
 
 
 def forget_index_generation() -> None:
-    """Read the generation again on the next request (the index was just created or recreated)."""
+    """Read the generation again on the next request (the index was just created or recreated), and forget the
+    semantic results of the old one."""
+    forget_semantic_results()
     with _generation_lock:
         _generation_cache.update(value=None, at=float("-inf"))

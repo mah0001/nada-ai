@@ -58,11 +58,14 @@ class Ranked:
     passages: list[dict[str, Any]] = field(default_factory=list)
 
 
-def knn_body(vector: list[float], filter_clauses: list[dict[str, Any]], policy: StudyPolicy) -> dict[str, Any]:
+def knn_body(
+    vector: list[float], filter_clauses: list[dict[str, Any]], policy: StudyPolicy, *, size: int | None = None
+) -> dict[str, Any]:
     """Vector search on the chunk index: filters apply *before* the search (the top ``k`` come from the filtered set),
-    and chunks collapse to one hit per study, keeping that study's best passages."""
+    and chunks collapse to one hit per study (at most ``size``, default ``semantic_window``), keeping that study's best
+    passages."""
     return {
-        "size": policy.semantic_window,
+        "size": size or policy.semantic_window,
         "track_total_hits": False,
         "_source": [f"{METADATA_OBJECT_KEY}.sid", f"{METADATA_OBJECT_KEY}.{FILTER_FACETS_KEY}.dataset_type"],
         "query": {
@@ -161,6 +164,23 @@ def apply_semantic_policy(hits: list[Ranked], policy: StudyPolicy) -> list[Ranke
         return []
     threshold = max(policy.semantic_min_score, hits[0].score * policy.semantic_relative_cutoff)
     return [hit for hit in hits if hit.score >= threshold]
+
+
+def apply_semantic_policy_by_type(hits: list[Ranked], policy: StudyPolicy) -> list[Ranked]:
+    """:func:`apply_semantic_policy` within each type, best first overall: each type keeps at most ``semantic_window``
+    studies, and its relative cutoff is anchored on its own best score, so a type the query is not about never sets
+    the bar for one it is (a strong paper on Africa no longer drops an indicator on electricity)."""
+    by_type: dict[str, list[Ranked]] = {}
+    for hit in hits:
+        by_type.setdefault(hit.dataset_type or "unknown", []).append(hit)
+    kept = [
+        hit
+        for group in by_type.values()
+        for hit in apply_semantic_policy(sorted(group, key=lambda h: -(h.score or 0.0)), policy)[
+            : policy.semantic_window
+        ]
+    ]
+    return sorted(kept, key=lambda h: (-(h.score or 0.0), h.sid))
 
 
 #: Reciprocal rank fusion constant: a study's fused score is the sum, over the lists it is in, of ``1 / (RRF_K + rank)``.

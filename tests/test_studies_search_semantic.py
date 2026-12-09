@@ -37,6 +37,7 @@ from nada_ai.search.backend.opensearch.studies_semantic import (
     Ranked,
     StudyPolicy,
     apply_semantic_policy,
+    apply_semantic_policy_by_type,
     knn_body,
     parse_semantic,
     passages_from_inner_hits,
@@ -343,6 +344,28 @@ def _is_idno_probe(body: dict[str, Any]) -> bool:
     return "must" not in clauses and any("term" in f and "idno" in f["term"] for f in clauses.get("filter", []))
 
 
+def _knn_types_kept(body: dict[str, Any]) -> tuple[str, bool]:
+    """The type a vector search's filter names, and whether it keeps (``term``) or leaves out (``must_not``) it."""
+    field = "metadata.filter_facets.dataset_type"
+    for clause in body["query"]["knn"]["embedding"]["filter"]["bool"]["filter"]:
+        if field in clause.get("term", {}):
+            return clause["term"][field], True
+        if "bool" in clause and "must_not" in clause["bool"]:
+            return clause["bool"]["must_not"][0]["term"][field], False
+    raise AssertionError("every vector search names the document type")
+
+
+def _knn_filtered(response: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """What the cluster would return for ``body``: the configured hits its type filter keeps, at most ``size``."""
+    named, keep = _knn_types_kept(body)
+    hits = [
+        h
+        for h in response["hits"]["hits"]
+        if (named in h["_source"]["metadata"]["filter_facets"]["dataset_type"]) == keep
+    ][: body["size"]]
+    return {**response, "hits": {"total": {"value": len(hits)}, "hits": hits}}
+
+
 def _cluster(
     *,
     lexical: dict | None = None,
@@ -366,7 +389,7 @@ def _cluster(
         if "collapse" in body:  # the vector search on the chunk index
             if chunks_missing:
                 raise NotFoundError(404, "index_not_found_exception", {})
-            return knn if knn is not None else _knn_response()
+            return _knn_filtered(knn if knn is not None else _knn_response(), body)
         clauses = body["query"]["bool"]
         if "must" in clauses:
             if "aggs" not in body:  # which of the semantic studies also match the keyword
@@ -440,8 +463,9 @@ def test_semantic_asks_the_chunk_index_then_the_study_index() -> None:
     )
     page = _run(semantic, _job(client, filters=StudyFilters(countries=[16])))
 
-    (chunk_index, knn), (study_index, lookup) = client.requests
-    assert chunk_index == "chunks" and knn["query"]["knn"]["embedding"]["vector"] == [0.1, 0.2, 0.3]
+    (_, knn), _, (study_index, lookup) = client.requests  # documents, every other type, then the lookup
+    assert [index for index, _ in client.requests[:2]] == ["chunks", "chunks"]
+    assert knn["query"]["knn"]["embedding"]["vector"] == [0.1, 0.2, 0.3]
     assert {"terms": {"metadata.filter_facets.countries": [16]}} in knn["query"]["knn"]["embedding"]["filter"]["bool"][
         "filter"
     ]
@@ -475,7 +499,7 @@ def test_semantic_below_the_floor_finds_nothing_and_skips_the_lookup() -> None:
     client = _cluster(knn=_knn_response(_knn_hit(5, 0.66), _knn_hit(6, 0.65)))
     page = _run(semantic, _job(client, query="xyzzy qwerty flurbo"))
     assert (page.found, page.hits) == (0, [])
-    assert [index for index, _ in client.requests] == ["chunks"]
+    assert [index for index, _ in client.requests] == ["chunks", "chunks"]
 
 
 def test_semantic_needs_an_embedding() -> None:
@@ -658,13 +682,14 @@ def test_an_exact_keyword_match_is_not_buried_under_semantic_only_studies() -> N
     assert _sids(page)[:2] == [1, 100]  # the keyword match ties with the best semantic one; both are on top
 
 
-def test_the_head_is_the_best_keyword_matches_over_all_types() -> None:
+def test_the_head_is_the_best_keyword_matches_of_the_tab() -> None:
     client = _cluster(head=HEAD, lexical=TAIL, **BLOCK)
     _run(hybrid, _job(client, filters=StudyFilters(types=["survey"], countries=[16])))
     (head,) = _bodies(client, "head")
     assert (head["from"], head["size"]) == (0, POLICY.fusion_window)
     assert head["sort"] == [{"_score": {"order": "desc"}}, {"sid": {"order": "asc"}}]
-    assert "post_filter" not in head and "dataset_type" not in str(head["query"])  # the tab never changes the order
+    # the tab narrows the head (a post filter: the per-type counts of the response still cover every type)
+    assert head["post_filter"] == {"terms": {"filter_facets.dataset_type": ["survey"]}}
     assert {"terms": {"filter_facets.countries": [16]}} in head["query"]["bool"]["filter"]
     assert _bodies(client, "vector")[0]["size"] == POLICY.semantic_window
 
@@ -729,12 +754,135 @@ def test_the_types_filter_narrows_found_and_the_hits_but_not_the_counts() -> Non
     tail = _lexical_response([(9, "NADA_9", 3.0, "survey")], total=31, counts={"survey": 30, "document": 9, "table": 1})
     client = _cluster(head=HEAD, lexical=tail, **BLOCK)
     page = _run(hybrid, _job(client, filters=StudyFilters(types=["survey"])))
-    assert _sids(page) == [1, 5, 7, 9]  # the surveys of the fused head, then the surveys among the other matches
+    # fused within the tab: keyword surveys 1, 5 and semantic survey 7 (first among the surveys, though third over
+    # every type) -- 7 ties with 1 and the sid breaks the tie -- then the surveys among the other matches
+    assert _sids(page) == [1, 7, 5, 9]
     assert page.found == 3 + 31
     assert page.counts_by_type == {"survey": 33, "document": 10, "table": 2}
     (body,) = _bodies(client, "tail")
     assert body["post_filter"] == {"terms": {"filter_facets.dataset_type": ["survey"]}}
     assert (body["from"], body["size"]) == (0, 12)
+
+
+def test_in_a_tab_the_other_types_semantic_studies_stay_out_of_the_tail_and_in_the_counts() -> None:
+    """A tab fuses only its own studies, but the counts of every tab are still its keyword matches plus its semantic
+    studies: a semantic study of another type is left out of the keyword tail and counted once, on its own."""
+    tail = _lexical_response([(9, "NADA_9", 3.0, "survey")], total=31, counts={"survey": 30, "document": 9, "table": 1})
+    client = _cluster(head=HEAD, lexical=tail, **BLOCK)
+    page = _run(hybrid, _job(client, filters=StudyFilters(types=["survey"])))
+    (body,) = _bodies(client, "tail")
+    excluded = body["query"]["bool"]["must_not"][0]["terms"]["sid"]
+    assert excluded[:3] == [1, 7, 5]  # the tab's fused head first
+    assert sorted(excluded) == [1, 2, 3, 5, 7]  # and the table 3 and the document 2 the vector search found
+    assert page.counts_by_type == {"survey": 33, "document": 10, "table": 2}  # the same as without the tab
+
+
+def test_a_tab_ranks_its_semantic_studies_among_its_own() -> None:
+    """Documents that crowd the top of the vector search do not push the tab's own semantic studies down the fusion:
+    an indicator that is the vector search's 6th study overall is the tab's 1st, and fuses as such."""
+    documents = [_knn_hit(100 + i, 0.90 - i * 0.002, "document") for i in range(5)]
+    client = _cluster(
+        head=_lexical_response(
+            [(10, "NADA_10", 20.0, "timeseries"), (11, "NADA_11", 18.0, "timeseries")],
+            total=2,
+            counts={"timeseries": 2},
+        ),
+        lexical=_lexical_response([], counts={}),
+        knn=_knn_response(*documents, _knn_hit(20, 0.88, "timeseries")),
+        lookup=_lookup_response(
+            [(100 + i, f"NADA_{100 + i}", "document") for i in range(5)] + [(20, "NADA_20", "timeseries")]
+        ),
+    )
+    page = _run(hybrid, _job(client, filters=StudyFilters(types=["timeseries"])))
+    # 10 and 20 are each first in their list (tie, broken by sid), then 11: over every type, 20 would have been 6th
+    # on the semantic side and come after 11
+    assert _sids(page) == [10, 20, 11]
+    assert page.found == 3
+
+
+#: A catalog where a region in the query lifts documents above every indicator: the documents score 0.90 down to
+#: 0.892, the indicators 20 and 21 score 0.78 and 0.77. One cutoff for every type (0.9 of 0.90) would drop both.
+_DOCUMENTS = [_knn_hit(100 + i, 0.90 - i * 0.002, "document") for i in range(5)]
+_INDICATORS = [_knn_hit(20, 0.78, "timeseries"), _knn_hit(21, 0.77, "timeseries")]
+_CROWDED = dict(
+    knn=_knn_response(*_DOCUMENTS, *_INDICATORS),
+    lookup=_lookup_response(
+        [(100 + i, f"NADA_{100 + i}", "document") for i in range(5)]
+        + [(20, "NADA_20", "timeseries"), (21, "NADA_21", "timeseries")]
+    ),
+)
+
+_TYPE = "metadata.filter_facets.dataset_type"
+
+
+@pytest.mark.parametrize("types", [None, ["timeseries"], ["document"]])
+def test_the_vector_search_runs_over_the_documents_and_over_every_other_type_whatever_the_tab(types) -> None:
+    client = _cluster(lexical=_lexical_response([], counts={}), **_CROWDED)
+    _run(hybrid, _job(client, filters=StudyFilters(types=types)))
+    documents, others = _bodies(client, "vector")
+    assert {"term": {_TYPE: "document"}} in documents["query"]["knn"]["embedding"]["filter"]["bool"]["filter"]
+    assert {"bool": {"must_not": [{"term": {_TYPE: "document"}}]}} in others["query"]["knn"]["embedding"]["filter"][
+        "bool"
+    ]["filter"]
+    assert "timeseries" not in str(documents["query"]) + str(others["query"])  # the tab picks, it does not search
+    assert (documents["size"], others["size"]) == (POLICY.semantic_window, 4 * POLICY.semantic_window)
+
+
+def test_each_type_keeps_its_window_and_is_cut_relative_to_its_own_best() -> None:
+    hits = [
+        *(
+            Ranked(sid=100 + i, score=0.90 - i * 0.02, matched_by=["semantic"], dataset_type="document")
+            for i in range(9)
+        ),
+        *(Ranked(sid=i, score=0.80, matched_by=["semantic"], dataset_type="timeseries") for i in range(1, 61)),
+        Ranked(sid=70, score=0.71, matched_by=["semantic"], dataset_type="timeseries"),  # under 0.9 of 0.80
+        Ranked(sid=80, score=0.67, matched_by=["semantic"], dataset_type="survey"),  # under the floor
+    ]
+    kept = apply_semantic_policy_by_type(hits, POLICY)
+    # documents: 0.90 down to 0.82 clear 0.9 x 0.90 = 0.81; the timeseries, cut against their own 0.80, keep 50
+    assert [r.sid for r in kept if r.dataset_type == "document"] == [100, 101, 102, 103, 104]
+    assert [r.sid for r in kept if r.dataset_type == "timeseries"] == list(range(1, 51))
+    assert [r.sid for r in kept][:6] == [100, 101, 102, 103, 104, 1]  # best first overall
+
+
+def test_the_all_tab_keeps_the_indicators_the_documents_outscore() -> None:
+    """The local reproduction of "access to electricity in Africa": the documents outscore the indicators, which are
+    still semantic matches, cut against the best indicator."""
+    client = _cluster(**_CROWDED)
+    page = _run(semantic, _job(client))
+    assert _sids(page) == [100, 101, 102, 103, 104, 20, 21]
+    assert page.counts_by_type == {"timeseries": 2, "document": 5}
+
+
+def test_a_tab_ranks_its_own_semantic_studies_when_documents_outscore_them() -> None:
+    head = _lexical_response([(20, "NADA_20", 9.0, "timeseries"), (30, "NADA_30", 5.0, "timeseries")])
+    client = _cluster(head=head, lexical=_lexical_response([], total=0, counts={}), agree=[20], **_CROWDED)
+    page = _run(hybrid, _job(client, filters=StudyFilters(types=["timeseries"])))
+    assert [(h["sid"], h["matched_by"]) for h in page.hits] == [
+        (20, ["lexical", "semantic"]),  # first in both lists
+        (21, ["semantic"]),
+        (30, ["lexical"]),
+    ]
+    assert page.found == 3
+    # every tab still counts its keyword matches plus its semantic studies
+    assert page.counts_by_type == {"timeseries": 3, "document": 5}
+    (tail,) = _bodies(client, "tail")
+    assert sorted(tail["query"]["bool"]["must_not"][0]["terms"]["sid"]) == [20, 21, 30, 100, 101, 102, 103, 104]
+
+
+def test_every_tab_counts_the_same_semantic_studies() -> None:
+    counts = [
+        _run(semantic, _job(_cluster(**_CROWDED), filters=StudyFilters(types=types))).counts_by_type
+        for types in (None, ["timeseries"], ["document"])
+    ]
+    assert counts == [{"timeseries": 2, "document": 5}] * 3
+
+
+def test_semantic_mode_in_a_tab_shows_the_tabs_own_semantic_studies() -> None:
+    client = _cluster(**_CROWDED)
+    page = _run(semantic, _job(client, filters=StudyFilters(types=["timeseries"])))
+    assert _sids(page) == [20, 21]
+    assert page.found == 2 and page.counts_by_type == {"timeseries": 2, "document": 5}
 
 
 def test_another_sort_orders_the_semantic_studies_and_the_keyword_matches_together() -> None:

@@ -148,11 +148,11 @@ replaces parsing raw engine hits.
 |---|---|---|
 | `browse` (no query) | Studies matching the filters, exact | None |
 | `lexical` | Every study matching the query and filters, exact | None |
-| `semantic` | Studies above the relevance floor and cutoff | `semantic_window` |
-| `hybrid` | Every keyword match plus the semantic studies that are not keyword matches, deduped by `sid`, exact | The semantic side only: `semantic_window` |
+| `semantic` | Studies above the relevance floor and cutoff | `semantic_window` per type |
+| `hybrid` | Every keyword match plus the semantic studies that are not keyword matches, deduped by `sid`, exact | The semantic side only: `semantic_window` per type |
 
 - **Nothing is cut.** The keyword matches are never capped: `found` counts all of them. Only the semantic side is bounded
-  (`limits.semantic_window`, starting at 50), because a vector search always has nearest studies.
+  (`limits.semantic_window` per type, starting at 50), because a vector search always has nearest studies.
 - **Paging depth.** `offset + limit` must be at most `limits.max_offset` (10,000) in every mode, and a larger request is
   `offset_out_of_range`. A query never finds that many studies in practice; when one does, `truncated` is true and the
   rest cannot be paged.
@@ -173,8 +173,16 @@ replaces parsing raw engine hits.
   `found` is the same whatever the sort.
 - There is **no score cutoff on keyword matches**: every study the match rules accept is a keyword match, and a study that
   mentions the word only in a low-weight field simply ranks after the ones with it in the title.
-- Choosing a tab (`types`) never changes which studies are in the result or their order. With a `types` filter, `found`
-  equals the sum of `search_counts_by_type` over those types; without one, the counts add up to `found`.
+- **Tabs (`types`).** In `browse` and `lexical` a tab only narrows the unfiltered result, in the same order. In
+  `semantic` and `hybrid` the semantic studies are found per type, the same way on every tab: one vector search over
+  the documents and one over every other type, and each type keeps its own `semantic_window` studies, with the
+  relevance cutoff relative to that type's best study. Documents are searched apart because each PDF page is a chunk:
+  their pages could otherwise fill the vector search and set the cutoff for every type. The tab only picks which of
+  those studies it lists. In `hybrid` with a relevance sort the fusion runs within the tab (the tab's best
+  `fusion_window` keyword matches, fused with the tab's semantic studies). `search_counts_by_type` counts, for each
+  type, its keyword matches plus its semantic studies, and is the same whichever tab is selected. With a `types`
+  filter, `found` equals the sum of `search_counts_by_type` over those types; without one, the counts add up to
+  `found`.
 - A query matching nothing returns `found: 0`, empty hits and empty counts. It is not an error.
 - A single-token query (also one in quotes, `"ABC-2020"`) is checked against every study's own idno (case- and
   accent-insensitively) before any scored search runs, in every mode; a match is the whole result (`found` = the

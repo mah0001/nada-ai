@@ -36,8 +36,8 @@ class Settings(BaseSettings):
     #: ``<index_name>-citations``. Lexical only: see ``docs/citations-search-contract.md``.
     citations_index_name: str | None = Field(default=None)
 
-    #: Study search: the most studies the semantic side adds to a relevance search (reported by ``GET /info`` as
-    #: ``limits.semantic_window``). The keyword matches are not capped: they are all returned and paged.
+    #: Study search: the most studies of each type the semantic side adds to a relevance search (reported by
+    #: ``GET /info`` as ``limits.semantic_window``). The keyword matches are not capped: they are all returned and paged.
     studies_semantic_window: int = Field(default=50, ge=1, le=200)
     #: Study search: how many of the best keyword matches are fused, by rank, with the semantic studies. The keyword
     #: matches beyond them follow in score order. (On the golden queries 10 to 100 rank the same.)
@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     studies_semantic_min_score: float = Field(default=0.70, ge=0.0, le=1.0)
     #: Study search: keep semantic matches scoring at least this fraction of the best semantic match.
     studies_semantic_relative_cutoff: float = Field(default=0.94, ge=0.0, le=1.0)
+    #: Study search: how long the semantic studies of a query and its filters are kept in the API process's memory, so a
+    #: tab switch, the next page or another sort reuses them (seconds; 0 turns the cache off). Every index write this
+    #: process makes empties it; the lifetime bounds how long a write by another process (a CLI ingest) goes unseen.
+    studies_semantic_cache_seconds: float = Field(default=60.0, ge=0.0, le=3600.0)
+    #: Study search: the most queries whose semantic studies are kept (each about 10-150 KB; 0 turns the cache off).
+    studies_semantic_cache_size: int = Field(default=128, ge=0, le=10_000)
     #: Study search: the most values one facet lists (``facets`` in the request); ``more`` says when some were left out.
     studies_facet_size: int = Field(default=500, ge=10, le=5_000)
 
@@ -107,14 +113,23 @@ class Settings(BaseSettings):
 
     embedding_model_kwargs_json: str | None = Field(default='{"dtype": "auto"}')
     embedding_device: str | None = Field(default=None)
-    embedding_batch_size: int = Field(default=32)
+    #: Most texts in one encode batch (see ``embedding_max_batch_tokens``, which bounds a batch's memory).
+    embedding_batch_size: int = Field(default=32, ge=1)
+    #: Most padded tokens in one encode batch: texts x the batch's longest text. This, not the number of texts, is what
+    #: a batch's memory grows with (CPU, harrier-270m, float32: about 56 KB per padded token, so 16,384 is about
+    #: 0.9 GB). Texts are sorted by length and packed under it; a text longer than the budget is embedded alone.
+    embedding_max_batch_tokens: int = Field(default=16_384, ge=256)
+    #: Query embeddings kept in the API process's memory, least recently used dropped first (each about 2.5 KB at
+    #: 640 dimensions; 0 turns the cache off). They never expire: a query's vector only changes with the model.
+    embedding_query_cache_size: int = Field(default=1024, ge=0, le=1_000_000)
     #: Longest input, in tokens, a text is embedded with; longer texts are cut off for the vector only (the stored
-    #: text and keyword search keep all of it). A batch is padded to its longest text, and some models accept tens of
-    #: thousands of tokens (harrier: 32,768), so one very long text could take the memory of a whole batch at that
-    #: length and get the process killed. Applied when the model loads; a model's own lower limit is kept.
-    #: Each chunk stores the cap its vector was made with (``embedding_input_cap``), and a stored vector is reused only
-    #: at the same cap, so changing this re-embeds each chunk as it is next indexed. 1024 covers a full PDF page.
-    embedding_max_seq_length: int = Field(default=1024, ge=16)
+    #: text and keyword search keep all of it). Batches are bounded by tokens (``embedding_max_batch_tokens``), so a
+    #: long text costs only its own length; this cap only bounds that one text (harrier accepts 32,768 tokens; one
+    #: 8,192-token text took about 0.4 GB on CPU). 8192 covers the densest PDF page (about 3,000 tokens) with room to
+    #: spare. Applied when the model loads; a model's own lower limit is kept. Each chunk stores the cap its vector
+    #: was made with (``embedding_input_cap``), and a stored vector is reused only at the same cap, so changing this
+    #: re-embeds each chunk as it is next indexed.
+    embedding_max_seq_length: int = Field(default=8192, ge=16)
     #: Caps ``torch.set_num_threads`` for the local SentenceTransformers backend.
     #: Unset (default) leaves PyTorch's own default, which is every visible CPU
     #: core — on a shared/local machine this is what turns "index the catalog"
