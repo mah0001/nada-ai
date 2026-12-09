@@ -59,12 +59,21 @@ class Ranked:
 
 
 def knn_body(
-    vector: list[float], filter_clauses: list[dict[str, Any]], policy: StudyPolicy, *, size: int | None = None
+    vector: list[float],
+    filter_clauses: list[dict[str, Any]],
+    policy: StudyPolicy,
+    *,
+    size: int | None = None,
+    passages: bool = True,
 ) -> dict[str, Any]:
     """Vector search on the chunk index: filters apply *before* the search (the top ``k`` come from the filtered set),
-    and chunks collapse to one hit per study (at most ``size``, default ``semantic_window``), keeping that study's best
-    passages."""
-    return {
+    and chunks collapse to one hit per study (at most ``size``, default ``semantic_window``).
+
+    With ``passages``, each study also brings back its best page passages. OpenSearch fetches them with one more
+    search per study, which is most of the cost of a vector search; only documents have pages, so a search over the
+    other types leaves them out.
+    """
+    body: dict[str, Any] = {
         "size": size or policy.semantic_window,
         "track_total_hits": False,
         "_source": [f"{METADATA_OBJECT_KEY}.sid", f"{METADATA_OBJECT_KEY}.{FILTER_FACETS_KEY}.dataset_type"],
@@ -91,6 +100,9 @@ def knn_body(
             },
         },
     }
+    if not passages:
+        del body["collapse"]["inner_hits"]
+    return body
 
 
 def _resource_id(meta: dict[str, Any]) -> int | None:

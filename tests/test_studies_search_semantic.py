@@ -344,10 +344,22 @@ def _is_idno_probe(body: dict[str, Any]) -> bool:
     return "must" not in clauses and any("term" in f and "idno" in f["term"] for f in clauses.get("filter", []))
 
 
+def _knn_filter(body: dict[str, Any]) -> list[dict[str, Any]]:
+    return body["query"]["knn"]["embedding"]["filter"]["bool"]["filter"]
+
+
+def _page_sids(body: dict[str, Any]) -> list[int] | None:
+    """The studies a page's passages are fetched for, or ``None`` for a vector search of the semantic studies."""
+    for clause in _knn_filter(body):
+        if "metadata.sid" in clause.get("terms", {}):
+            return clause["terms"]["metadata.sid"]
+    return None
+
+
 def _knn_types_kept(body: dict[str, Any]) -> tuple[str, bool]:
     """The type a vector search's filter names, and whether it keeps (``term``) or leaves out (``must_not``) it."""
     field = "metadata.filter_facets.dataset_type"
-    for clause in body["query"]["knn"]["embedding"]["filter"]["bool"]["filter"]:
+    for clause in _knn_filter(body):
         if field in clause.get("term", {}):
             return clause["term"][field], True
         if "bool" in clause and "must_not" in clause["bool"]:
@@ -356,13 +368,21 @@ def _knn_types_kept(body: dict[str, Any]) -> tuple[str, bool]:
 
 
 def _knn_filtered(response: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
-    """What the cluster would return for ``body``: the configured hits its type filter keeps, at most ``size``."""
-    named, keep = _knn_types_kept(body)
-    hits = [
-        h
-        for h in response["hits"]["hits"]
-        if (named in h["_source"]["metadata"]["filter_facets"]["dataset_type"]) == keep
-    ][: body["size"]]
+    """What the cluster would return for ``body``: the configured hits its filter keeps, at most ``size``, with their
+    passages (inner hits) only when the body asks for them."""
+    sids = _page_sids(body)
+    if sids is not None:
+        hits = [h for h in response["hits"]["hits"] if h["_source"]["metadata"]["sid"] in sids]
+    else:
+        named, keep = _knn_types_kept(body)
+        hits = [
+            h
+            for h in response["hits"]["hits"]
+            if (named in h["_source"]["metadata"]["filter_facets"]["dataset_type"]) == keep
+        ]
+    hits = hits[: body["size"]]
+    if "inner_hits" not in body["collapse"]:
+        hits = [{k: v for k, v in h.items() if k != "inner_hits"} for h in hits]
     return {**response, "hits": {"total": {"value": len(hits)}, "hits": hits}}
 
 
@@ -414,7 +434,7 @@ def _bodies(client: MagicMock, kind: str) -> list[dict[str, Any]]:
     for _, body in client.requests:
         clauses = body["query"]["bool"] if "query" in body and "bool" in body["query"] else {}
         if "collapse" in body:
-            found = "vector"
+            found = "passages" if _page_sids(body) is not None else "vector"
         elif "must" not in clauses:
             found = "lookup" if "aggs" not in body else "browse"
         elif "aggs" not in body:
@@ -463,8 +483,9 @@ def test_semantic_asks_the_chunk_index_then_the_study_index() -> None:
     )
     page = _run(semantic, _job(client, filters=StudyFilters(countries=[16])))
 
-    (_, knn), _, (study_index, lookup) = client.requests  # documents, every other type, then the lookup
-    assert [index for index, _ in client.requests[:2]] == ["chunks", "chunks"]
+    # documents, every other type, the lookup, then the passages of the page's documents
+    (_, knn), _, (study_index, lookup), (passages_index, passages) = client.requests
+    assert [index for index, _ in client.requests[:2]] == ["chunks", "chunks"] and passages_index == "chunks"
     assert knn["query"]["knn"]["embedding"]["vector"] == [0.1, 0.2, 0.3]
     assert {"terms": {"metadata.filter_facets.countries": [16]}} in knn["query"]["knn"]["embedding"]["filter"]["bool"][
         "filter"
@@ -530,7 +551,8 @@ def test_semantic_with_another_sort_re_sorts_the_block_in_opensearch() -> None:
     )
     page = _run(semantic, _job(client, sort_by=SortField.title, sort_order=SortOrder.asc))
     assert [h["sid"] for h in page.hits] == [9, 5]
-    assert {"terms": {"sid": [5, 9]}} in client.requests[-1][1]["query"]["bool"]["filter"]
+    (browse_body,) = _bodies(client, "browse")
+    assert {"terms": {"sid": [5, 9]}} in browse_body["query"]["bool"]["filter"]
 
 
 # -- hybrid: the semantic studies fused with the best keyword matches, then every other keyword match
@@ -826,6 +848,8 @@ def test_the_vector_search_runs_over_the_documents_and_over_every_other_type_wha
     ]["filter"]
     assert "timeseries" not in str(documents["query"]) + str(others["query"])  # the tab picks, it does not search
     assert (documents["size"], others["size"]) == (POLICY.semantic_window, 4 * POLICY.semantic_window)
+    # each study's passages cost OpenSearch one more search: they are fetched for the page's documents only
+    assert "inner_hits" not in documents["collapse"] and "inner_hits" not in others["collapse"]
 
 
 def test_each_type_keeps_its_window_and_is_cut_relative_to_its_own_best() -> None:
@@ -1061,3 +1085,41 @@ def test_the_semantic_window_reaches_the_vector_search_from_settings(monkeypatch
     with _running(monkeypatch, cluster, _Model()) as client:
         _post(client, {"query": "poverty"})
     assert _bodies(cluster, "vector")[0]["size"] == 7
+
+
+def test_the_passages_are_fetched_for_the_documents_on_the_page_only() -> None:
+    knn = _knn_response(
+        *(_knn_hit(100 + i, 0.90 - i * 0.002, "document", [_passage(i, 0.88)]) for i in range(5)),
+        _knn_hit(20, 0.85, "timeseries"),
+    )
+    lookup = _lookup_response(
+        [(100 + i, f"NADA_{100 + i}", "document") for i in range(5)] + [(20, "NADA_20", "timeseries")]
+    )
+    client = _cluster(knn=knn, lookup=lookup)
+    page = _run(semantic, _job(client, limit=3))
+    (body,) = _bodies(client, "passages")
+    clauses = body["query"]["knn"]["embedding"]["filter"]["bool"]["filter"]
+    assert {"terms": {"metadata.sid": [100, 101, 102]}} in clauses  # the page's documents, not all five
+    assert {"term": {"metadata.qfield": "passages"}} in clauses
+    assert body["size"] == 3 and "inner_hits" in body["collapse"]
+    assert [h["passages"][0]["page"] for h in page.hits] == [1, 2, 3]
+
+
+def test_a_page_without_semantic_documents_fetches_no_passages() -> None:
+    client = _cluster(**_CROWDED)
+    _run(semantic, _job(client, filters=StudyFilters(types=["timeseries"])))
+    assert _bodies(client, "passages") == []
+
+
+def test_a_page_whose_passages_fail_is_still_returned() -> None:
+    client = _cluster(**BLOCK)
+    search = client.search
+
+    async def failing(index: str, body: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        if "collapse" in body and _page_sids(body) is not None:
+            raise TimeoutError("slow cluster")
+        return await search(index, body, **kw)
+
+    client.search = failing
+    page = _run(semantic, _job(client))
+    assert _sids(page) == [3, 2, 7] and all("passages" not in h for h in page.hits)

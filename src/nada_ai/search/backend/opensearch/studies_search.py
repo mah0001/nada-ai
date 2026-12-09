@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import re
 import unicodedata
 from collections import Counter
@@ -56,6 +57,8 @@ from nada_ai.search.backend.opensearch.studies_semantic import (
 )
 from nada_ai.search.cursor import Cursor, Direction, SortValueKind, encode
 from nada_ai.search.query_heuristics import split_quoted
+
+logger = logging.getLogger(__name__)
 
 #: Sort field -> the study-index field it orders by.
 SORT_FIELDS: dict[SortField, str] = {
@@ -863,7 +866,8 @@ async def _enrich(job: SearchJob, ranked: list[Ranked]) -> tuple[list[Ranked], f
     return kept, _took(response), [body]
 
 
-#: The one type indexed page by page: a study's PDF pages give it hundreds of chunks, where any other study has a few.
+#: The one type indexed page by page: a study's PDF pages give it hundreds of chunks, where any other study has a few;
+#: the only one with page passages.
 PAGED_TYPE = "document"
 
 #: Studies the vector search over the other types returns, before each type keeps its ``semantic_window``: they share
@@ -875,8 +879,8 @@ async def _vector_search(
     job: SearchJob, vector: list[float], clauses: list[dict[str, Any]], size: int
 ) -> tuple[list[Ranked], float, list[dict[str, Any]]]:
     """The studies (at most ``size``) one vector search finds among the chunks ``clauses`` select, best first, before
-    the floor and the cutoff."""
-    body = knn_body(vector, clauses, job.policy, size=size)
+    the floor and the cutoff. Without passages: see :func:`_with_passages`."""
+    body = knn_body(vector, clauses, job.policy, size=size, passages=False)
     response = await _search(job.client, job.chunk_index, body, job.timeout_seconds)
     return parse_semantic(response, job.policy), _took(response), [_debug_body(body)]
 
@@ -894,6 +898,8 @@ class SemanticBlocks:
     studies: list[Ranked]
     took_ms: float
     request_bodies: list[dict[str, Any]]
+    #: The query vector, for the passages of the documents a page shows (see :func:`_with_passages`).
+    vector: list[float] | None = None
 
 
 def _in_types(ranked: Ranked, types: list[str] | None) -> bool:
@@ -917,19 +923,56 @@ async def _semantic_blocks(job: SearchJob) -> SemanticBlocks:
     cache, key = job.semantic_cache, _semantic_cache_key(job)
     cached = cache.get(key) if cache is not None else None
     if cached is not None:
-        studies, age = copy.deepcopy(cached[0]), cached[1]
+        (stored, vector), age = cached
+        studies = copy.deepcopy(stored)
         bodies: list[dict[str, Any]] = [{"semantic_results_cache": {"hit": True, "age_seconds": round(age, 1)}}]
         took = 0.0
     else:
-        studies, took, bodies = await _semantic_studies(job)
+        studies, vector, took, bodies = await _semantic_studies(job)
         if cache is not None:
-            cache.put(key, copy.deepcopy(studies))
+            cache.put(key, (copy.deepcopy(studies), vector))
     tab = [r for r in studies if _in_types(r, job.filters.types)]
-    return SemanticBlocks(tab, studies, took, bodies)
+    return SemanticBlocks(tab, studies, took, bodies, vector)
 
 
-async def _semantic_studies(job: SearchJob) -> tuple[list[Ranked], float, list[dict[str, Any]]]:
-    """Every semantic study of the query and the filters but the tab, best first.
+async def _with_passages(job: SearchJob, blocks: SemanticBlocks, page: StudyPage) -> StudyPage:
+    """The page, with the best page passages of each document on it that the vector search found.
+
+    Fetched for the page only, in one vector search limited to its documents (at most ``limit``): fetching them with
+    every semantic study took OpenSearch one more search per study, most of the cost of a vector search. A page whose
+    passages cannot be fetched is still returned, without them.
+    """
+    by_sid = {r.sid: r for r in blocks.studies}
+    sids = [
+        h["sid"]
+        for h in page.hits
+        if "semantic" in h.get("matched_by", [])
+        and getattr(by_sid.get(h["sid"]), "dataset_type", None) == PAGED_TYPE
+    ]
+    if not sids or blocks.vector is None:
+        return page
+    clauses = [
+        *filter_clauses(job.filters, CHUNK_FIELDS),
+        {"terms": {f"{METADATA_OBJECT_KEY}.sid": sids}},
+        {"term": {f"{METADATA_OBJECT_KEY}.qfield": "passages"}},
+    ]
+    body = knn_body(blocks.vector, clauses, job.policy, size=len(sids), passages=True)
+    try:
+        response = await _search(job.client, job.chunk_index, body, job.timeout_seconds)
+    except Exception as e:  # noqa: BLE001 - the passages only illustrate a hit; the page stands without them
+        logger.warning("study search: the passages of the page could not be fetched: %s", e)
+        return page
+    passages = {r.sid: r.passages for r in parse_semantic(response, job.policy)}
+    for hit in page.hits:
+        if passages.get(hit["sid"]):
+            hit["passages"] = passages[hit["sid"]]
+    page.took_ms = (page.took_ms or 0.0) + _took(response)
+    page.request_bodies = [*page.request_bodies, _debug_body(body)]
+    return page
+
+
+async def _semantic_studies(job: SearchJob) -> tuple[list[Ranked], list[float], float, list[dict[str, Any]]]:
+    """Every semantic study of the query and the filters but the tab, best first, and the query vector.
 
     Two vector searches run in parallel on the one query vector: over the documents, and over every other type. Each
     type then keeps its own ``semantic_window`` studies, cut relative to its own best score (see
@@ -955,7 +998,7 @@ async def _semantic_studies(job: SearchJob) -> tuple[list[Ranked], float, list[d
     hits = apply_semantic_policy_by_type(list(unique.values()), job.policy)
     # the study index has the last word on a study's type (and drops a study the filters exclude)
     studies, took_lookup, lookup = await _enrich(job, hits)
-    return studies, took_docs + took_others + took_lookup, [*bodies_docs, *bodies_others, *lookup]
+    return studies, vector, took_docs + took_others + took_lookup, [*bodies_docs, *bodies_others, *lookup]
 
 
 async def semantic(job: SearchJob) -> StudyPage:
@@ -973,7 +1016,7 @@ async def semantic(job: SearchJob) -> StudyPage:
         facets = await facet_counts(job, _semantic_match(list(by_sid)))
         kept = blocks.tab if job.sort_order is SortOrder.desc else blocks.tab[::-1]
         page = StudyPage(len(kept), counts, [_hit(r) for r in kept[job.offset : job.offset + job.limit]], took, bodies)
-        return facets.into(page)
+        return facets.into(await _with_passages(job, blocks, page))
 
     # the sids pin the set; `types` narrows `found` only, exactly as in browse
     resorted, facets = await asyncio.gather(
@@ -987,7 +1030,7 @@ async def semantic(job: SearchJob) -> StudyPage:
         took + (resorted.took_ms or 0.0),
         [*bodies, *resorted.request_bodies],
     )
-    return facets.into(page)
+    return facets.into(await _with_passages(job, blocks, page))
 
 
 # ---------------------------------------------------------------------------------------
@@ -1083,20 +1126,19 @@ async def hybrid(job: SearchJob) -> StudyPage:
             _search(job.client, job.index, body, job.timeout_seconds),
             facet_task,
         )
-        return facets.into(
-            StudyPage(
-                found=_total(response),
-                counts_by_type=_by_type(response),
-                hits=[
-                    _fused_hit(by_sid[sid], agree)
-                    if (sid := int(h["_source"]["sid"])) in by_sid
-                    else _hybrid_hit(_keyword_hit(h))
-                    for h in response["hits"]["hits"]
-                ],
-                took_ms=took + took_agree + _took(response),
-                request_bodies=[*bodies, body_agree, body],
-            )
+        page = StudyPage(
+            found=_total(response),
+            counts_by_type=_by_type(response),
+            hits=[
+                _fused_hit(by_sid[sid], agree)
+                if (sid := int(h["_source"]["sid"])) in by_sid
+                else _hybrid_hit(_keyword_hit(h))
+                for h in response["hits"]["hits"]
+            ],
+            took_ms=took + took_agree + _took(response),
+            request_bodies=[*bodies, body_agree, body],
         )
+        return facets.into(await _with_passages(job, blocks, page))
 
     # the head: the tab's best keyword matches (the ``types`` post filter), fused with the tab's semantic studies, so
     # that each list is ranked among the studies the tab shows
@@ -1166,7 +1208,7 @@ async def hybrid(job: SearchJob) -> StudyPage:
         took_ms=took + took_agree + _took(head_response) + _took(response),
         request_bodies=[*bodies, body_agree, head_body, body],
     )
-    return facets.into(page)
+    return facets.into(await _with_passages(job, blocks, page))
 
 
 #: One executor per effective mode this engine serves.
